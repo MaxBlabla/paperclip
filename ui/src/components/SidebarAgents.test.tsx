@@ -11,6 +11,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 
 const mockAgentsApi = vi.hoisted(() => ({
   list: vi.fn(),
+  chatFeedback: vi.fn(),
   pause: vi.fn(),
   resume: vi.fn(),
 }));
@@ -219,6 +220,7 @@ describe("SidebarAgents", () => {
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
     mockAgentsApi.list.mockResolvedValue([makeAgent({})]);
+    mockAgentsApi.chatFeedback.mockResolvedValue({});
     mockAgentsApi.pause.mockResolvedValue(makeAgent({ status: "paused" }));
     mockAgentsApi.resume.mockResolvedValue(makeAgent({}));
     mockAuthApi.getSession.mockResolvedValue({
@@ -746,5 +748,21 @@ describe("SidebarAgents", () => {
     await flushReact();
 
     expect(mockAgentsApi.resume).not.toHaveBeenCalled();
+  });
+
+  it("shows a reply badge when an agent is waiting on chat feedback", async () => {
+    mockAgentsApi.list.mockResolvedValue([
+      makeAgent({ id: "agent-reply", name: "Reply Bot", urlKey: "reply-bot" }),
+    ]);
+    mockAgentsApi.chatFeedback.mockResolvedValue({
+      "agent-reply": {
+        awaitingReply: true,
+        latestMessageAt: "2026-07-08T20:00:00.000Z",
+      },
+    });
+
+    await renderSidebarAgents();
+
+    expect(container.textContent).toContain("reply");
   });
 });

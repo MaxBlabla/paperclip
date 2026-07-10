@@ -5927,6 +5927,10 @@ export function issueRoutes(
     if (!(await assertCheapRecoveryIssueAssigneeProfileAllowed(req, res, existing, req.body))) return;
 
     const actor = getActorInfo(req);
+    if (actor.actorType === "agent" && existing.status === "backlog") {
+      res.status(403).json({ error: "Agents cannot modify backlog issues. Move the issue out of backlog first." });
+      return;
+    }
     const isClosed = isClosedIssueStatus(existing.status);
     const isBlocked = existing.status === "blocked";
     const normalizedAssigneeAgentId = await normalizeIssueAssigneeAgentReference(
@@ -7086,6 +7090,10 @@ export function issueRoutes(
 
     if (req.actor.type === "agent" && req.actor.agentId !== req.body.agentId) {
       res.status(403).json({ error: "Agent can only checkout as itself" });
+      return;
+    }
+    if (req.actor.type === "agent" && issue.status === "backlog") {
+      res.status(403).json({ error: "Agents cannot checkout backlog issues. Move the issue out of backlog first." });
       return;
     }
 

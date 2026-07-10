@@ -18,6 +18,7 @@ export const sessionCodec: AdapterSessionCodec = {
       readNonEmptyString(record.workdir) ??
       readNonEmptyString(record.folder);
     return {
+      ...record,
       sessionId,
       ...(cwd ? { cwd } : {}),
     };
@@ -34,6 +35,7 @@ export const sessionCodec: AdapterSessionCodec = {
       readNonEmptyString(params.workdir) ??
       readNonEmptyString(params.folder);
     return {
+      ...params,
       sessionId,
       ...(cwd ? { cwd } : {}),
     };

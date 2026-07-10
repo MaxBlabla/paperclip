@@ -606,20 +606,28 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         : "";
     const wakePrompt = renderPaperclipWakePrompt(context.paperclipWake, { resumedSession: canResumeSession });
     const shouldUseResumeDeltaPrompt = canResumeSession && wakePrompt.length > 0;
-    const renderedHeartbeatPrompt = shouldUseResumeDeltaPrompt ? "" : renderTemplate(promptTemplate, templateData);
+    const directPrompt = asString(context.paperclipDirectPrompt, "").trim();
+    const renderedHeartbeatPrompt = directPrompt.length > 0 || shouldUseResumeDeltaPrompt
+      ? ""
+      : renderTemplate(promptTemplate, templateData);
     const sessionHandoffNote = asString(context.paperclipSessionHandoffMarkdown, "").trim();
+    const taskContextNote = asString(context.paperclipTaskMarkdown, "").trim();
     const userPrompt = joinPromptSections([
       renderedBootstrapPrompt,
+      directPrompt,
       wakePrompt,
       sessionHandoffNote,
+      taskContextNote,
       renderedHeartbeatPrompt,
     ]);
     const promptMetrics = {
       systemPromptChars: renderedSystemPromptExtension.length,
       promptChars: userPrompt.length,
       bootstrapPromptChars: renderedBootstrapPrompt.length,
+      directPromptChars: directPrompt.length,
       wakePromptChars: wakePrompt.length,
       sessionHandoffChars: sessionHandoffNote.length,
+      taskContextChars: taskContextNote.length,
       heartbeatPromptChars: renderedHeartbeatPrompt.length,
     };
 

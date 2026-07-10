@@ -114,6 +114,7 @@ function SidebarAgentItem({
   starred = false,
   onToggleStar,
   starPending = false,
+  awaitingChatReply = false,
 }: {
   activeAgentId: string | null;
   activeTab: string | null;
@@ -129,6 +130,7 @@ function SidebarAgentItem({
   starred?: boolean;
   onToggleStar?: (agent: Agent, starred: boolean) => void;
   starPending?: boolean;
+  awaitingChatReply?: boolean;
 }) {
   const routeRef = agentRouteRef(agent);
   const href = activeTab ? `${agentUrl(agent)}/${activeTab}` : agentUrl(agent);
@@ -168,7 +170,7 @@ function SidebarAgentItem({
       {!rail && hasInvalidOrgChain ? (
         <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" aria-label="Invalid reporting chain" />
       ) : null}
-      {!rail && (agent.pauseReason === "budget" || runCount > 0) && (
+      {!rail && (agent.pauseReason === "budget" || runCount > 0 || awaitingChatReply) && (
         <span className="ml-auto flex items-center gap-1.5 shrink-0">
           {agent.pauseReason === "budget" ? (
             <BudgetSidebarMarker title="Agent paused by budget" />
@@ -183,6 +185,17 @@ function SidebarAgentItem({
             <span className="text-[11px] font-medium text-blue-600 dark:text-blue-400">
               {runCount} live
             </span>
+          ) : null}
+          {awaitingChatReply ? (
+            <>
+              <span className="relative flex h-2 w-2" aria-label="Agent is waiting for your reply" title="Agent is waiting for your reply">
+                <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75" />
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-500" />
+              </span>
+              <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                reply
+              </span>
+            </>
           ) : null}
         </span>
       )}
@@ -326,6 +339,12 @@ export function SidebarAgents({ streamlined = false }: { streamlined?: boolean }
   const { data: liveRuns } = useQuery({
     queryKey: queryKeys.liveRuns(selectedCompanyId!),
     queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!),
+    enabled: !!selectedCompanyId,
+    refetchInterval: 10_000,
+  });
+  const { data: chatFeedback } = useQuery({
+    queryKey: selectedCompanyId ? queryKeys.agents.chatFeedback(selectedCompanyId) : ["agents", "__disabled__", "chat-feedback"] as const,
+    queryFn: () => agentsApi.chatFeedback(selectedCompanyId!),
     enabled: !!selectedCompanyId,
     refetchInterval: 10_000,
   });
@@ -545,6 +564,7 @@ export function SidebarAgents({ streamlined = false }: { streamlined?: boolean }
       starred={isStarredRow || isStarred(membershipsQuery.data, "agent", agent.id)}
       onToggleStar={toggleStarAgent}
       starPending={agentStarPending(agent)}
+      awaitingChatReply={chatFeedback?.[agent.id]?.awaitingReply === true}
     />
   );
 
