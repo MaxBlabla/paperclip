@@ -14,29 +14,35 @@ import {
 // and the existing reuse policy for issue_commented and other reasons.
 
 describe("PF-4 shouldResetTaskSessionForWake", () => {
-  it("resets the session when wakeReason is heartbeat_timer", () => {
+  it("does not reset the session when wakeReason is heartbeat_timer by default", () => {
     expect(
       shouldResetTaskSessionForWake({
         source: "scheduler",
         reason: "interval_elapsed",
         wakeReason: "heartbeat_timer",
       }),
-    ).toBe(true);
+    ).toBe(false);
   });
 
-  it("still resets for the existing reset reasons", () => {
+  it("still resets for the existing reset reasons in issue scope", () => {
     for (const wakeReason of [
       "issue_assigned",
       "execution_review_requested",
       "execution_approval_requested",
       "execution_changes_requested",
     ] as const) {
-      expect(shouldResetTaskSessionForWake({ wakeReason })).toBe(true);
+      expect(shouldResetTaskSessionForWake({ wakeReason, paperclipSessionScope: "issue" })).toBe(true);
     }
   });
 
   it("still respects forceFreshSession === true", () => {
     expect(shouldResetTaskSessionForWake({ forceFreshSession: true })).toBe(true);
+  });
+
+  it("still resets timer wakes when explicitly forced back to issue scope", () => {
+    expect(
+      shouldResetTaskSessionForWake({ wakeReason: "heartbeat_timer", paperclipSessionScope: "issue" }),
+    ).toBe(true);
   });
 
   it("does not reset for issue_commented (preserve continuation context)", () => {
@@ -58,25 +64,28 @@ describe("PF-4 shouldResetTaskSessionForWake", () => {
 });
 
 describe("PF-4 describeSessionResetReason", () => {
-  it("describes heartbeat_timer wakes explicitly so run logs explain the reset", () => {
+  it("returns null for heartbeat_timer by default because agent scope stays alive", () => {
     const reason = describeSessionResetReason({
       wakeReason: "heartbeat_timer",
     });
-    expect(reason).toBe("wake reason is heartbeat_timer (timer-driven wake starts fresh)");
+    expect(reason).toBeNull();
   });
 
-  it("returns the existing reasons for the existing reset triggers", () => {
-    expect(describeSessionResetReason({ wakeReason: "issue_assigned" })).toBe(
+  it("returns the existing reasons for the existing reset triggers in issue scope", () => {
+    expect(describeSessionResetReason({ wakeReason: "issue_assigned", paperclipSessionScope: "issue" })).toBe(
       "wake reason is issue_assigned",
     );
-    expect(describeSessionResetReason({ wakeReason: "execution_review_requested" })).toBe(
+    expect(describeSessionResetReason({ wakeReason: "execution_review_requested", paperclipSessionScope: "issue" })).toBe(
       "wake reason is execution_review_requested",
     );
-    expect(describeSessionResetReason({ wakeReason: "execution_approval_requested" })).toBe(
+    expect(describeSessionResetReason({ wakeReason: "execution_approval_requested", paperclipSessionScope: "issue" })).toBe(
       "wake reason is execution_approval_requested",
     );
-    expect(describeSessionResetReason({ wakeReason: "execution_changes_requested" })).toBe(
+    expect(describeSessionResetReason({ wakeReason: "execution_changes_requested", paperclipSessionScope: "issue" })).toBe(
       "wake reason is execution_changes_requested",
+    );
+    expect(describeSessionResetReason({ wakeReason: "heartbeat_timer", paperclipSessionScope: "issue" })).toBe(
+      "wake reason is heartbeat_timer (timer-driven wake starts fresh)",
     );
   });
 
@@ -90,6 +99,7 @@ describe("PF-4 describeSessionResetReason", () => {
     expect(describeSessionResetReason({ wakeReason: "issue_commented" })).toBeNull();
     expect(describeSessionResetReason({ wakeReason: "transient_failure_retry" })).toBeNull();
     expect(describeSessionResetReason({ wakeReason: "unknown_reason" })).toBeNull();
+    expect(describeSessionResetReason({ wakeReason: "heartbeat_timer", paperclipSessionScope: "agent" })).toBeNull();
     expect(describeSessionResetReason(null)).toBeNull();
     expect(describeSessionResetReason(undefined)).toBeNull();
   });
@@ -97,11 +107,14 @@ describe("PF-4 describeSessionResetReason", () => {
   it("agrees with shouldResetTaskSessionForWake on every input — non-null reason iff should reset", () => {
     const cases: Array<Record<string, unknown> | null | undefined> = [
       { wakeReason: "heartbeat_timer" },
+      { wakeReason: "heartbeat_timer", paperclipSessionScope: "issue" },
       { wakeReason: "issue_assigned" },
-      { wakeReason: "execution_review_requested" },
-      { wakeReason: "execution_approval_requested" },
-      { wakeReason: "execution_changes_requested" },
+      { wakeReason: "issue_assigned", paperclipSessionScope: "issue" },
+      { wakeReason: "execution_review_requested", paperclipSessionScope: "issue" },
+      { wakeReason: "execution_approval_requested", paperclipSessionScope: "issue" },
+      { wakeReason: "execution_changes_requested", paperclipSessionScope: "issue" },
       { forceFreshSession: true },
+      { wakeReason: "heartbeat_timer", paperclipSessionScope: "agent" },
       { wakeReason: "issue_commented" },
       { wakeReason: "transient_failure_retry" },
       { wakeReason: "unknown_reason" },

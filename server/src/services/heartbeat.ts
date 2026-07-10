@@ -29,6 +29,7 @@ import {
   agentConfigRevisions,
   agentRuntimeState,
   agentTaskSessions,
+  agentChatMessages,
   agentWakeupRequests,
   activityLog,
   approvals,
@@ -890,6 +891,15 @@ export function extractMentionedSkillIdsFromSources(
     }
   }
   return [...mentionedIds];
+}
+
+export function readExplicitRunScopedSkillKeys(
+  context: Record<string, unknown> | null | undefined,
+): string[] {
+  const raw = Array.isArray(context?.paperclipRunScopedSkillKeys) ? context.paperclipRunScopedSkillKeys : [];
+  return Array.from(new Set(raw
+    .map((value) => (typeof value === "string" ? value.trim() : ""))
+    .filter(Boolean)));
 }
 
 export function applyRunScopedMentionedSkillKeys(
@@ -2479,6 +2489,18 @@ function parseIssueAssigneeAdapterOverrides(
  * simpler `agentRuntimeState.sessionId` fallback.
  */
 const HEARTBEAT_TASK_KEY = "__heartbeat__";
+const AGENT_SESSION_TASK_KEY = "__agent__";
+const CHAT_DISPATCH_SCOPE_KEY = "__chat__";
+const CHAT_IDLE_GRACE_MS = 10 * 60 * 1000;
+
+type PaperclipSessionScope = "issue" | "agent";
+
+export function resolvePaperclipSessionScope(
+  config: Record<string, unknown> | null | undefined,
+): PaperclipSessionScope {
+  const raw = readNonEmptyString(config?.paperclipSessionScope);
+  return raw === "issue" ? "issue" : "agent";
+}
 
 function deriveTaskKey(
   contextSnapshot: Record<string, unknown> | null | undefined,
@@ -2493,6 +2515,39 @@ function deriveTaskKey(
     readNonEmptyString(payload?.issueId) ??
     null
   );
+}
+
+export function isPaperclipChatContext(
+  contextSnapshot: Record<string, unknown> | null | undefined,
+) {
+  return Boolean(readNonEmptyString(contextSnapshot?.paperclipChatAgentId));
+}
+
+export function deriveDispatchScopeKey(
+  contextSnapshot: Record<string, unknown> | null | undefined,
+  payload: Record<string, unknown> | null | undefined,
+) {
+  if (isPaperclipChatContext(contextSnapshot) || readNonEmptyString(payload?.paperclipChatAgentId)) {
+    return CHAT_DISPATCH_SCOPE_KEY;
+  }
+
+  const explicit = deriveTaskKey(contextSnapshot, payload);
+  if (explicit) return explicit;
+
+  const wakeSource = readNonEmptyString(contextSnapshot?.wakeSource) ?? readNonEmptyString(payload?.wakeSource);
+  if (wakeSource === "timer") return HEARTBEAT_TASK_KEY;
+
+  return null;
+}
+
+export function agentChatReplyNeedsUserResponse(input: {
+  role: string | null | undefined;
+  kind: string | null | undefined;
+  body: string | null | undefined;
+}) {
+  if (input.role !== "assistant") return false;
+  if (input.kind === "question") return true;
+  return /\?/.test(input.body ?? "");
 }
 
 /**
@@ -2512,6 +2567,9 @@ export function deriveTaskKeyWithHeartbeatFallback(
   contextSnapshot: Record<string, unknown> | null | undefined,
   payload: Record<string, unknown> | null | undefined,
 ) {
+  const sessionScope = resolvePaperclipSessionScope(parseObject(contextSnapshot));
+  if (sessionScope === "agent") return AGENT_SESSION_TASK_KEY;
+
   const explicit = deriveTaskKey(contextSnapshot, payload);
   if (explicit) return explicit;
 
@@ -2525,6 +2583,9 @@ export function shouldResetTaskSessionForWake(
   contextSnapshot: Record<string, unknown> | null | undefined,
 ) {
   if (contextSnapshot?.forceFreshSession === true) return true;
+
+  const sessionScope = resolvePaperclipSessionScope(parseObject(contextSnapshot));
+  if (sessionScope === "agent") return false;
 
   const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
   if (
@@ -2544,6 +2605,366 @@ export function shouldResetTaskSessionForWake(
     return true;
   }
   return false;
+}
+
+async function ensureAgentHomeMemoryScaffold(agentHome: string) {
+  await fs.mkdir(agentHome, { recursive: true });
+  await Promise.all([
+    fs.mkdir(path.join(agentHome, "life", "projects"), { recursive: true }),
+    fs.mkdir(path.join(agentHome, "life", "areas"), { recursive: true }),
+    fs.mkdir(path.join(agentHome, "life", "resources"), { recursive: true }),
+    fs.mkdir(path.join(agentHome, "life", "archives"), { recursive: true }),
+    fs.mkdir(path.join(agentHome, "memory"), { recursive: true }),
+  ]);
+  const seedFile = async (target: string, content: string) => {
+    try {
+      await fs.access(target);
+    } catch {
+      await fs.writeFile(target, content, "utf8");
+    }
+  };
+  await Promise.all([
+    seedFile(path.join(agentHome, "MEMORY.md"), "# Tacit knowledge\n\nOperational preferences and learned patterns live here.\n"),
+    seedFile(path.join(agentHome, "life", "index.md"), "# PARA index\n\n- projects/\n- areas/\n- resources/\n- archives/\n"),
+  ]);
+}
+
+function memorySlug(value: string | null | undefined) {
+  const raw = (value ?? "").trim().toLowerCase();
+  const slug = raw.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return slug || "unknown";
+}
+
+function yamlBlock(label: string, value: string | null | undefined) {
+  const body = (value ?? "").trim();
+  if (!body) return `${label}: ""`;
+  const indented = body.split("\n").map((line) => `  ${line}`).join("\n");
+  return `${label}: |-\n${indented}`;
+}
+
+function isoDate(value: string) {
+  return value.slice(0, 10);
+}
+
+function hashMemoryValue(value: string) {
+  return createHash("sha1").update(value).digest("hex").slice(0, 12);
+}
+
+async function pathExists(target: string) {
+  try {
+    await fs.access(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isArchivedIssueStatus(status: string | null | undefined) {
+  const normalized = (status ?? "").trim().toLowerCase();
+  return normalized === "done" || normalized === "resolved" || normalized === "completed" || normalized === "closed";
+}
+
+function buildProjectMemoryEntityKey(issue: {
+  id: string;
+  identifier: string | null;
+  title: string | null;
+}) {
+  return memorySlug(issue.identifier ?? issue.title ?? issue.id);
+}
+
+function buildProjectMemoryEntityPath(issue: {
+  id: string;
+  identifier: string | null;
+  title: string | null;
+}) {
+  return `projects/${buildProjectMemoryEntityKey(issue)}`;
+}
+
+type ParaMemoryFact = {
+  id: string;
+  fact: string;
+  category: "relationship" | "milestone" | "status" | "preference";
+  timestamp: string;
+  source: string;
+  relatedEntities: string[];
+};
+
+export function buildParaMemoryFacts(input: {
+  issue: { id: string; identifier: string | null; title: string | null; status: string | null };
+  runStatus: string;
+  finishedAtIso: string;
+  nextAction?: string | null;
+  error?: string | null;
+}) {
+  const { issue, runStatus, finishedAtIso } = input;
+  const issueLabel = issue.identifier ?? issue.id;
+  const timestamp = isoDate(finishedAtIso);
+  const relatedEntities = [buildProjectMemoryEntityPath(issue)];
+  const facts: ParaMemoryFact[] = [
+    {
+      id: `issue-status-${memorySlug(issue.status)}`,
+      fact: `${issueLabel} status is ${issue.status ?? "unknown"}.`,
+      category: isArchivedIssueStatus(issue.status) ? "milestone" : "status",
+      timestamp,
+      source: timestamp,
+      relatedEntities,
+    },
+  ];
+
+  const nextAction = readNonEmptyString(input.nextAction);
+  if (nextAction) {
+    facts.push({
+      id: `next-action-${hashMemoryValue(nextAction)}`,
+      fact: `Next action for ${issueLabel}: ${nextAction}`,
+      category: "status",
+      timestamp,
+      source: timestamp,
+      relatedEntities,
+    });
+  }
+
+  const error = readNonEmptyString(input.error);
+  if (runStatus === "failed" && error) {
+    facts.push({
+      id: `failure-${hashMemoryValue(error)}`,
+      fact: `Failure while working on ${issueLabel}: ${error}`,
+      category: "status",
+      timestamp,
+      source: timestamp,
+      relatedEntities,
+    });
+  }
+
+  return facts;
+}
+
+function renderParaMemoryFactYaml(fact: ParaMemoryFact) {
+  const relatedEntities = fact.relatedEntities.length > 0
+    ? ["related_entities:", ...fact.relatedEntities.map((value) => `  - \"${value}\"`)].join("\n")
+    : 'related_entities: []';
+  return [
+    `- id: \"${fact.id}\"`,
+    yamlBlock("fact", fact.fact).replace(/^/gm, "  "),
+    `  category: \"${fact.category}\"`,
+    `  timestamp: \"${fact.timestamp}\"`,
+    `  source: \"${fact.source}\"`,
+    '  status: "active"',
+    '  superseded_by: null',
+    relatedEntities.replace(/^/gm, "  "),
+    `  last_accessed: \"${fact.timestamp}\"`,
+    '  access_count: 0',
+  ].join("\n");
+}
+
+async function appendUniqueParaMemoryFacts(target: string, facts: ParaMemoryFact[]) {
+  if (facts.length === 0) return;
+  const existing = await fs.readFile(target, "utf8").catch(() => "");
+  const additions = facts.filter((fact) => !existing.includes(`id: \"${fact.id}\"`));
+  if (additions.length === 0) return;
+  const prefix = existing.trim().length > 0 ? "\n" : "";
+  await fs.appendFile(target, `${prefix}${additions.map(renderParaMemoryFactYaml).join("\n")}\n`, "utf8");
+}
+
+async function resolveProjectMemoryDir(agentHome: string, issue: {
+  id: string;
+  identifier: string | null;
+  title: string | null;
+  status: string | null;
+}) {
+  const key = buildProjectMemoryEntityKey(issue);
+  const activeDir = path.join(agentHome, "life", "projects", key);
+  const archiveDir = path.join(agentHome, "life", "archives", "projects", key);
+  await fs.mkdir(path.dirname(archiveDir), { recursive: true });
+  const shouldArchive = isArchivedIssueStatus(issue.status);
+  if (shouldArchive) {
+    if (await pathExists(activeDir) && !(await pathExists(archiveDir))) {
+      await fs.rename(activeDir, archiveDir);
+    }
+    return archiveDir;
+  }
+  if (await pathExists(archiveDir) && !(await pathExists(activeDir))) {
+    await fs.rename(archiveDir, activeDir);
+  }
+  return activeDir;
+}
+
+async function appendRunDailyNote(agentHome: string, markdown: string, runId: string, atIso: string) {
+  const day = isoDate(atIso);
+  const target = path.join(agentHome, "memory", `${day}.md`);
+  const marker = `run:${runId}`;
+  const existing = await fs.readFile(target, "utf8").catch(() => "");
+  if (existing.includes(marker)) return;
+  const section = [
+    existing.trimEnd(),
+    existing.trim().length > 0 ? "" : "# Daily notes",
+    `## ${atIso} (${marker})`,
+    markdown.trim(),
+    "",
+  ].filter(Boolean).join("\n");
+  await fs.writeFile(target, `${section}\n`, "utf8");
+}
+
+async function persistParaMemoryForRun(
+  db: Db,
+  run: typeof heartbeatRuns.$inferSelect,
+  agent: typeof agents.$inferSelect,
+) {
+  const context = parseObject(run.contextSnapshot);
+  const issueId = readNonEmptyString(context.issueId) ?? readNonEmptyString(context.taskId);
+  const finishedAtIso = (run.finishedAt ?? new Date()).toISOString();
+  const agentHome = resolveDefaultAgentWorkspaceDir(agent.id);
+  await ensureAgentHomeMemoryScaffold(agentHome);
+
+  const resultJson = parseObject(run.resultJson);
+  const summary = (
+    readNonEmptyString(run.nextAction)
+    ?? readNonEmptyString(run.livenessReason)
+    ?? readNonEmptyString(resultJson.summary)
+    ?? readNonEmptyString(resultJson.result)
+    ?? readNonEmptyString(resultJson.message)
+    ?? readNonEmptyString(run.error)
+    ?? "No summary recorded."
+  ).trim();
+
+  const issue = issueId
+    ? await db
+        .select({
+          id: issues.id,
+          identifier: issues.identifier,
+          title: issues.title,
+          status: issues.status,
+          projectId: issues.projectId,
+        })
+        .from(issues)
+        .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId)))
+        .then((rows) => rows[0] ?? null)
+    : null;
+  const continuationSummary = issueId ? await getIssueContinuationSummaryDocument(db, issueId) : null;
+
+  const dailyMarkdown = [
+    `- agent: ${agent.name} (${agent.id})`,
+    `- status: ${run.status}`,
+    issue ? `- issue: ${issue.identifier ?? issue.id} — ${issue.title}` : null,
+    `- summary: ${summary}`,
+    continuationSummary?.body ? `- continuation: ${continuationSummary.body.replace(/\n+/g, " ")}` : null,
+  ].filter(Boolean).join("\n");
+  await appendRunDailyNote(agentHome, dailyMarkdown, run.id, finishedAtIso);
+
+  if (!issue) return;
+
+  const projectDir = await resolveProjectMemoryDir(agentHome, issue);
+  await fs.mkdir(projectDir, { recursive: true });
+  const summaryMd = [
+    `# ${issue.identifier ?? issue.id} — ${issue.title}`,
+    "",
+    `- issue_id: ${issue.id}`,
+    `- project_id: ${issue.projectId ?? ""}`,
+    `- status: ${issue.status}`,
+    `- last_run_id: ${run.id}`,
+    `- last_updated_at: ${finishedAtIso}`,
+    `- archived: ${isArchivedIssueStatus(issue.status) ? "true" : "false"}`,
+    "",
+    "## Latest summary",
+    "",
+    summary,
+    continuationSummary?.body
+      ? ["", "## Continuation summary", "", continuationSummary.body].join("\n")
+      : "",
+    "",
+  ].filter(Boolean).join("\n");
+  await fs.writeFile(path.join(projectDir, "summary.md"), `${summaryMd.trim()}\n`, "utf8");
+
+  await appendUniqueParaMemoryFacts(
+    path.join(projectDir, "items.yaml"),
+    buildParaMemoryFacts({
+      issue,
+      runStatus: run.status,
+      finishedAtIso,
+      nextAction: readNonEmptyString(run.nextAction),
+      error: readNonEmptyString(run.error),
+    }),
+  );
+}
+
+type AgentChatMessagePayload = {
+  role: "assistant" | "system";
+  kind: "message" | "question";
+  body: string;
+  questionJson: Record<string, unknown> | null;
+};
+
+export function buildAgentChatMessageForRun(run: {
+  status: string;
+  error?: string | null;
+  nextAction?: string | null;
+  resultJson?: Record<string, unknown> | null;
+}): AgentChatMessagePayload | null {
+  const resultJson = parseObject(run.resultJson);
+  const question = parseObject(resultJson.question);
+  const questionPrompt = readNonEmptyString(question?.prompt);
+  if (run.status === "succeeded") {
+    const body = (
+      questionPrompt
+      ?? readNonEmptyString(run.nextAction)
+      ?? readNonEmptyString(resultJson.summary)
+      ?? readNonEmptyString(resultJson.result)
+      ?? readNonEmptyString(resultJson.message)
+      ?? "Done."
+    ).trim();
+    const isQuestion = Boolean(questionPrompt) || body.includes("?");
+    return {
+      role: "assistant",
+      kind: isQuestion ? "question" : "message",
+      body,
+      questionJson: questionPrompt ? question : null,
+    };
+  }
+
+  const error = readNonEmptyString(run.error) ?? `Run ${run.status}`;
+  return {
+    role: "system",
+    kind: "message",
+    body: error,
+    questionJson: null,
+  };
+}
+
+async function persistAgentChatMessageForRun(
+  db: Db,
+  run: typeof heartbeatRuns.$inferSelect,
+  agent: typeof agents.$inferSelect,
+) {
+  const context = parseObject(run.contextSnapshot);
+  if (readNonEmptyString(context.paperclipChatAgentId) !== agent.id) return;
+  const existing = await db
+    .select({ id: agentChatMessages.id })
+    .from(agentChatMessages)
+    .where(eq(agentChatMessages.runId, run.id))
+    .limit(1)
+    .then((rows) => rows[0] ?? null);
+  if (existing) return;
+
+  const payload = buildAgentChatMessageForRun({
+    status: run.status,
+    error: run.error,
+    nextAction: run.nextAction,
+    resultJson: parseObject(run.resultJson),
+  });
+  if (!payload) return;
+
+  await db.insert(agentChatMessages).values({
+    companyId: run.companyId,
+    agentId: agent.id,
+    issueId: readNonEmptyString(context.paperclipChatIssueId) ?? null,
+    runId: run.id,
+    role: payload.role,
+    kind: payload.kind,
+    body: payload.body,
+    questionJson: payload.questionJson,
+    createdByActorType: payload.role === "assistant" ? "agent" : "system",
+    createdByActorId: payload.role === "assistant" ? agent.id : null,
+    createdAt: run.finishedAt ?? new Date(),
+  });
 }
 
 function shouldRequireIssueCommentForWake(
@@ -2639,6 +3060,9 @@ export function describeSessionResetReason(
   contextSnapshot: Record<string, unknown> | null | undefined,
 ) {
   if (contextSnapshot?.forceFreshSession === true) return "forceFreshSession was requested";
+
+  const sessionScope = resolvePaperclipSessionScope(parseObject(contextSnapshot));
+  if (sessionScope === "agent") return null;
 
   const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
   if (wakeReason === "issue_assigned") return "wake reason is issue_assigned";
@@ -3784,6 +4208,10 @@ function enrichWakeContextSnapshot(input: {
   if (!readNonEmptyString(contextSnapshot["wakeTriggerDetail"]) && triggerDetail) {
     contextSnapshot.wakeTriggerDetail = triggerDetail;
   }
+  const directPrompt = readNonEmptyString(payload?.["prompt"]);
+  if (!readNonEmptyString(contextSnapshot["paperclipDirectPrompt"]) && directPrompt) {
+    contextSnapshot.paperclipDirectPrompt = directPrompt;
+  }
   normalizeModelProfileWakeContext({ contextSnapshot, payload });
   normalizeInteractionContinuationWakeContext(contextSnapshot, payload);
 
@@ -4187,8 +4615,8 @@ export async function buildPaperclipWakePayload(input: {
   };
 }
 
-function runTaskKey(run: typeof heartbeatRuns.$inferSelect) {
-  return deriveTaskKey(run.contextSnapshot as Record<string, unknown> | null, null);
+function runDispatchScopeKey(run: typeof heartbeatRuns.$inferSelect) {
+  return deriveDispatchScopeKey(run.contextSnapshot as Record<string, unknown> | null, null);
 }
 
 function isSameTaskScope(left: string | null, right: string | null) {
@@ -9835,6 +10263,44 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     }
   }
 
+  async function getAgentChatActivity(companyId: string, agentId: string, now = new Date()) {
+    const [pendingChatRun, latestMessage] = await Promise.all([
+      db
+        .select({ id: heartbeatRuns.id })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, companyId),
+            eq(heartbeatRuns.agentId, agentId),
+            inArray(heartbeatRuns.status, ["queued", "running"]),
+            sql`${heartbeatRuns.contextSnapshot} ->> 'paperclipChatAgentId' = ${agentId}`,
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+      db
+        .select({
+          role: agentChatMessages.role,
+          kind: agentChatMessages.kind,
+          body: agentChatMessages.body,
+          createdAt: agentChatMessages.createdAt,
+        })
+        .from(agentChatMessages)
+        .where(and(eq(agentChatMessages.companyId, companyId), eq(agentChatMessages.agentId, agentId)))
+        .orderBy(desc(agentChatMessages.createdAt))
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+    ]);
+
+    if (pendingChatRun) return { active: true };
+    if (!latestMessage) return { active: false };
+    if (agentChatReplyNeedsUserResponse(latestMessage)) return { active: true };
+
+    return {
+      active: now.getTime() - latestMessage.createdAt.getTime() < CHAT_IDLE_GRACE_MS,
+    };
+  }
+
   async function startNextQueuedRunForAgent(agentId: string) {
     return withAgentStartLock(agentId, async () => {
       const agent = await getAgent(agentId);
@@ -9848,9 +10314,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       }
       const policy = parseHeartbeatPolicy(agent);
       const runningCount = await countRunningRunsForAgent(agentId);
-      const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
+      const maxConcurrentRuns = resolvePaperclipSessionScope(parseObject(agent.adapterConfig)) === "agent"
+        ? 1
+        : policy.maxConcurrentRuns;
+      const availableSlots = Math.max(0, maxConcurrentRuns - runningCount);
       if (availableSlots <= 0) return [];
 
+      const chatActivity = await getAgentChatActivity(agent.companyId, agentId);
       const queuedRuns = await db
         .select()
         .from(heartbeatRuns)
@@ -9858,9 +10328,14 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         .orderBy(asc(heartbeatRuns.createdAt));
       if (queuedRuns.length === 0) return [];
 
-      const dependencyReadiness = await listQueuedRunDependencyReadiness(agent.companyId, queuedRuns);
+      const eligibleQueuedRuns = chatActivity.active
+        ? queuedRuns.filter((run) => isPaperclipChatContext(parseObject(run.contextSnapshot)))
+        : queuedRuns;
+      if (eligibleQueuedRuns.length === 0) return [];
+
+      const dependencyReadiness = await listQueuedRunDependencyReadiness(agent.companyId, eligibleQueuedRuns);
       const queuedIssueIds = [...new Set(
-        queuedRuns
+        eligibleQueuedRuns
           .map((run) => readNonEmptyString(parseObject(run.contextSnapshot).issueId))
           .filter((issueId): issueId is string => Boolean(issueId)),
       )];
@@ -9878,7 +10353,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         );
       const issueById = new Map(issueRows.map((row) => [row.id, row]));
       const companyAgents = await listCompanyAgentOrgRows(agent.companyId);
-      const prioritizedRuns = [...queuedRuns].sort((left, right) => {
+      const prioritizedRuns = [...eligibleQueuedRuns].sort((left, right) => {
         const leftIssueId = readNonEmptyString(parseObject(left.contextSnapshot).issueId);
         const rightIssueId = readNonEmptyString(parseObject(right.contextSnapshot).issueId);
         const leftReadiness = leftIssueId ? dependencyReadiness.get(leftIssueId) : null;
@@ -9948,6 +10423,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
     const runtime = await ensureRuntimeState(agent);
     const context = parseObject(run.contextSnapshot);
+    context.paperclipSessionScope = resolvePaperclipSessionScope(parseObject(agent.adapterConfig));
     const taskKey = deriveTaskKeyWithHeartbeatFallback(context, null);
     const sessionCodec = getAdapterSessionCodec(agent.adapterType);
     const issueId = readNonEmptyString(context.issueId);
@@ -10382,11 +10858,15 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       : selectedEnvironmentId
         ? await environmentsSvc.getById(selectedEnvironmentId)
         : null;
-    const runScopedMentionedSkillKeys = await resolveRunScopedMentionedSkillKeys({
-      db,
-      companyId: agent.companyId,
-      issueId,
-    });
+    const explicitRunScopedSkillKeys = readExplicitRunScopedSkillKeys(context);
+    const runScopedMentionedSkillKeys = Array.from(new Set([
+      ...await resolveRunScopedMentionedSkillKeys({
+        db,
+        companyId: agent.companyId,
+        issueId,
+      }),
+      ...explicitRunScopedSkillKeys,
+    ]));
     const pushCapabilityPreflightRequired = requiresPushCapabilityPreflight({
       adapterType: agent.adapterType,
       issueId,
@@ -10993,7 +11473,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       realization: workspaceRealization,
       agentHome: await (async () => {
         const home = resolveDefaultAgentWorkspaceDir(agent.id);
-        await fs.mkdir(home, { recursive: true });
+        await ensureAgentHomeMemoryScaffold(home);
         return home;
       })(),
     };
@@ -11295,7 +11775,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       if (runScopedMentionedSkillKeys.length > 0) {
         await onLog(
           "stdout",
-          `[paperclip] Enabled run-scoped skills from issue mentions: ${runScopedMentionedSkillKeys.join(", ")}\n`,
+          `[paperclip] Enabled run-scoped skills: ${runScopedMentionedSkillKeys.join(", ")}\n`,
         );
       }
       for (const warning of runtimeWorkspaceWarnings) {
@@ -11781,6 +12261,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
             mergeAdapterRecoveryMetadata({
               resultJson: {
                 ...parseObject(adapterResult.resultJson),
+                ...(adapterResult.question ? { question: adapterResult.question } : {}),
                 configFreshness: configFreshnessResultMetadata,
               },
               errorFamily: adapterResult.errorFamily ?? null,
@@ -11845,6 +12326,12 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         });
         const livenessRun = finalizedRun;
         await refreshContinuationSummaryForRun(livenessRun, agent);
+        await persistParaMemoryForRun(db, livenessRun, agent).catch((err) => {
+          logger.warn({ err, runId: livenessRun.id, agentId: agent.id }, "failed to persist PARA memory for run");
+        });
+        await persistAgentChatMessageForRun(db, livenessRun, agent).catch((err) => {
+          logger.warn({ err, runId: livenessRun.id, agentId: agent.id }, "failed to persist agent chat message for run");
+        });
         const skipRunIssueComment = parseObject(livenessRun.contextSnapshot).skipIssueComment === true;
         if (issueId && outcome === "succeeded" && !skipRunIssueComment) {
           try {
@@ -12088,6 +12575,12 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         });
         const livenessRun = await classifyAndPersistRunLiveness(failedRun) ?? failedRun;
         await refreshContinuationSummaryForRun(livenessRun, agent);
+        await persistParaMemoryForRun(db, livenessRun, agent).catch((err) => {
+          logger.warn({ err, runId: livenessRun.id, agentId: agent.id }, "failed to persist PARA memory for failed run");
+        });
+        await persistAgentChatMessageForRun(db, livenessRun, agent).catch((err) => {
+          logger.warn({ err, runId: livenessRun.id, agentId: agent.id }, "failed to persist agent chat message for failed run");
+        });
         if (!isWorkspaceValidationFailedRun(livenessRun) && !isConfigurationIncompleteFailedRun(livenessRun)) {
           await finalizeIssueCommentPolicy(livenessRun, agent);
         }
@@ -13041,6 +13534,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const agent = await getAgent(agentId);
     if (!agent) throw notFound("Agent not found");
 
+    const sessionScope = resolvePaperclipSessionScope(parseObject(agent.adapterConfig));
+    enrichedContextSnapshot.paperclipSessionScope = sessionScope;
+    const derivedTaskKey = deriveTaskKeyWithHeartbeatFallback(enrichedContextSnapshot, payload);
+    if (derivedTaskKey) {
+      enrichedContextSnapshot.taskKey = derivedTaskKey;
+    }
+
     const writeSkippedRequest = async (
       skipReason: string,
       patch: Partial<typeof agentWakeupRequests.$inferInsert> = {},
@@ -13086,7 +13586,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       return null;
     }
 
-    const explicitResumeSession = await resolveExplicitResumeSessionOverride(agent, payload, taskKey);
+    const explicitResumeSession = await resolveExplicitResumeSessionOverride(agent, payload, derivedTaskKey ?? taskKey);
     if (explicitResumeSession) {
       enrichedContextSnapshot.resumeFromRunId = explicitResumeSession.resumeFromRunId;
       enrichedContextSnapshot.resumeSessionDisplayId = explicitResumeSession.sessionDisplayId;
@@ -13102,7 +13602,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       }
       issueId = readNonEmptyString(enrichedContextSnapshot.issueId) ?? issueId;
     }
-    const effectiveTaskKey = readNonEmptyString(enrichedContextSnapshot.taskKey) ?? taskKey;
+    const effectiveTaskKey = readNonEmptyString(enrichedContextSnapshot.taskKey) ?? derivedTaskKey ?? taskKey;
     const sessionBefore =
       explicitResumeSession?.sessionDisplayId ??
       await resolveSessionBeforeForWakeup(agent, effectiveTaskKey);
@@ -13811,14 +14311,15 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .where(and(eq(heartbeatRuns.agentId, agentId), inArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES])))
       .orderBy(desc(heartbeatRuns.createdAt));
 
+    const dispatchScopeKey = deriveDispatchScopeKey(enrichedContextSnapshot, payload);
     const sameScopeQueuedRun = activeRuns.find(
-      (candidate) => candidate.status === "queued" && isSameTaskScope(runTaskKey(candidate), taskKey),
+      (candidate) => candidate.status === "queued" && isSameTaskScope(runDispatchScopeKey(candidate), dispatchScopeKey),
     );
     const sameScopeScheduledRetryRun = activeRuns.find(
-      (candidate) => candidate.status === "scheduled_retry" && isSameTaskScope(runTaskKey(candidate), taskKey),
+      (candidate) => candidate.status === "scheduled_retry" && isSameTaskScope(runDispatchScopeKey(candidate), dispatchScopeKey),
     );
     const sameScopeRunningRun = activeRuns.find(
-      (candidate) => candidate.status === "running" && isSameTaskScope(runTaskKey(candidate), taskKey),
+      (candidate) => candidate.status === "running" && isSameTaskScope(runDispatchScopeKey(candidate), dispatchScopeKey),
     );
     const shouldQueueFollowupForRunningWake =
       Boolean(sameScopeRunningRun) &&

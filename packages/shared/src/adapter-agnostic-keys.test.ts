@@ -12,6 +12,7 @@ const EXPECTED_ADAPTER_AGNOSTIC_KEYS = [
   "graceSec",
   "bootstrapPromptTemplate",
   "paperclipSkillSync",
+  "paperclipSessionScope",
 ] as const;
 
 function readRepoFile(pathFromRoot: string) {

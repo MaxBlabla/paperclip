@@ -56,6 +56,37 @@ export interface ClaudeLoginResult {
   stderr: string;
 }
 
+export interface AgentChatChoice {
+  key: string;
+  label: string;
+  description?: string;
+}
+
+export interface AgentChatMessage {
+  id: string;
+  agentId: string;
+  issueId: string | null;
+  runId: string | null;
+  role: "user" | "assistant" | "system";
+  kind: "message" | "question";
+  body: string;
+  questionJson: { prompt?: string; choices?: AgentChatChoice[] } | null;
+  createdByActorType: string | null;
+  createdByActorId: string | null;
+  createdAt: string;
+}
+
+export interface AgentChatState {
+  taskKey: string;
+  messages: AgentChatMessage[];
+  pendingRun: { id: string; status: string; createdAt: string } | null;
+}
+
+export type AgentChatFeedback = Record<string, {
+  awaitingReply: boolean;
+  latestMessageAt: string | null;
+}>;
+
 export interface OrgNode {
   id: string;
   name: string;
@@ -188,6 +219,12 @@ export const agentsApi = {
     api.get<AgentRuntimeState>(agentPath(id, companyId, "/runtime-state")),
   taskSessions: (id: string, companyId?: string) =>
     api.get<AgentTaskSession[]>(agentPath(id, companyId, "/task-sessions")),
+  chatFeedback: (companyId: string) =>
+    api.get<AgentChatFeedback>(`/companies/${encodeURIComponent(companyId)}/agent-chat-feedback`),
+  chat: (id: string, companyId?: string) =>
+    api.get<AgentChatState>(agentPath(id, companyId, "/chat")),
+  sendChatMessage: (id: string, data: { body: string; issueId?: string | null }, companyId?: string) =>
+    api.post<{ message: AgentChatMessage; runId: string }>(agentPath(id, companyId, "/chat/messages"), data),
   resetSession: (id: string, taskKey?: string | null, companyId?: string) =>
     api.post<void>(agentPath(id, companyId, "/runtime-state/reset-session"), { taskKey: taskKey ?? null }),
   adapterModels: (

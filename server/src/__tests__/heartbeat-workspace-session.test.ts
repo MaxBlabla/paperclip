@@ -7,13 +7,19 @@ import { describe, expect, it, vi } from "vitest";
 import type { agents } from "@paperclipai/db";
 import { sessionCodec as codexSessionCodec } from "@paperclipai/adapter-codex-local/server";
 import { resolveDefaultAgentWorkspaceDir } from "../home-paths.js";
+import { buildAgentChatTaskMarkdown } from "../routes/agents.js";
 import {
   applyPersistedExecutionWorkspaceConfig,
   assertGitSensitiveAdapterWorkspaceValid,
   assertPushCapabilityCheckoutValid,
+  buildAgentChatMessageForRun,
   buildExplicitResumeSessionOverride,
+  readExplicitRunScopedSkillKeys,
+  deriveDispatchScopeKey,
+  agentChatReplyNeedsUserResponse,
   buildEffectiveRunSessionConfigMetadata,
   buildEffectiveRunWorkspaceConfigMetadata,
+  buildParaMemoryFacts,
   buildWorkspaceConfigFreshnessOperation,
   deriveTaskKeyWithHeartbeatFallback,
   extractWakeCommentIds,
@@ -33,6 +39,7 @@ import {
   resolveWorkspaceAfterLowTrustPreflight,
   resolveRuntimeSessionParamsForWorkspace,
   shouldDeferFollowupWakeForSameIssue,
+  isArchivedIssueStatus,
   stripHostWorkspaceProvisionForLowTrustSandbox,
   stripWorkspaceRuntimeFromExecutionRunConfig,
   shouldResetTaskSessionForModelChange,
@@ -239,6 +246,99 @@ function buildIssueAncestryDb(rows: Array<{ id: string; companyId: string; paren
     }),
   };
 }
+
+describe("run-scoped skill helpers", () => {
+  it("reads explicit run-scoped skill keys from context", () => {
+    expect(readExplicitRunScopedSkillKeys({ paperclipRunScopedSkillKeys: ["grill-me", "grill-me", "  para-memory-files  ", null] })).toEqual([
+      "grill-me",
+      "para-memory-files",
+    ]);
+  });
+});
+
+describe("dispatch scope helpers", () => {
+  it("keeps chat dispatch separate from agent session scope", () => {
+    expect(deriveDispatchScopeKey({ paperclipSessionScope: "agent", paperclipChatAgentId: "agent-1", issueId: "issue-1" }, null)).toBe("__chat__");
+    expect(deriveDispatchScopeKey({ paperclipSessionScope: "agent", issueId: "issue-1" }, null)).toBe("issue-1");
+  });
+
+  it("treats assistant questions as waiting on the user", () => {
+    expect(agentChatReplyNeedsUserResponse({ role: "assistant", kind: "question", body: "Pick one" })).toBe(true);
+    expect(agentChatReplyNeedsUserResponse({ role: "assistant", kind: "message", body: "Need anything else?" })).toBe(true);
+    expect(agentChatReplyNeedsUserResponse({ role: "assistant", kind: "message", body: "Done." })).toBe(false);
+  });
+});
+
+describe("agent chat helpers", () => {
+  it("builds chat task markdown that keeps the agent in chat mode", () => {
+    const markdown = buildAgentChatTaskMarkdown({
+      agentName: "CEO",
+      body: "@grill-me should we do this now?",
+      requestedSkillRefs: ["grill-me"],
+      persistRelevantMemory: true,
+    });
+
+    expect(markdown).toContain('Mode: "direct_chat"');
+    expect(markdown).toContain("Direct chat directive:");
+    expect(markdown).toContain("Do not review planned items, inbox, backlog, assigned issues");
+    expect(markdown).toContain("should we do this now?");
+    expect(markdown).not.toContain("@grill-me should we do this now?");
+  });
+
+  it("turns structured run questions into assistant question messages", () => {
+    expect(buildAgentChatMessageForRun({
+      status: "succeeded",
+      resultJson: {
+        summary: "Need your choice.",
+        question: {
+          prompt: "Which deploy target should I use?",
+          choices: [{ key: "prod", label: "Production" }],
+        },
+      },
+    })).toEqual({
+      role: "assistant",
+      kind: "question",
+      body: "Which deploy target should I use?",
+      questionJson: {
+        prompt: "Which deploy target should I use?",
+        choices: [{ key: "prod", label: "Production" }],
+      },
+    });
+  });
+
+  it("turns failed chat runs into system messages", () => {
+    expect(buildAgentChatMessageForRun({ status: "failed", error: "Auth expired" })).toEqual({
+      role: "system",
+      kind: "message",
+      body: "Auth expired",
+      questionJson: null,
+    });
+  });
+});
+
+describe("PARA memory promotion helpers", () => {
+  it("archives done issues", () => {
+    expect(isArchivedIssueStatus("done")).toBe(true);
+    expect(isArchivedIssueStatus("resolved")).toBe(true);
+    expect(isArchivedIssueStatus("open")).toBe(false);
+  });
+
+  it("promotes durable issue facts instead of raw run dumps", () => {
+    expect(
+      buildParaMemoryFacts({
+        issue: { id: "issue-1", identifier: "PAP-1", title: "Fix auth", status: "in_progress" },
+        runStatus: "failed",
+        finishedAtIso: "2026-07-08T20:00:00.000Z",
+        nextAction: "Retry after rotating the token",
+        error: "401 from upstream",
+      }),
+    ).toEqual([
+      expect.objectContaining({ id: "issue-status-in-progress", category: "status" }),
+      expect.objectContaining({ category: "status", fact: "Next action for PAP-1: Retry after rotating the token" }),
+      expect.objectContaining({ category: "status", fact: "Failure while working on PAP-1: 401 from upstream" }),
+    ]);
+  });
+});
 
 describe("assertGitSensitiveAdapterWorkspaceValid", () => {
   it("rejects a project-workspace-linked issue that is missing its project id before adapter launch", async () => {
@@ -1349,20 +1449,24 @@ describe("stripWorkspaceRuntimeFromExecutionRunConfig", () => {
 });
 
 describe("shouldResetTaskSessionForWake", () => {
-  it("resets session context on assignment wake", () => {
-    expect(shouldResetTaskSessionForWake({ wakeReason: "issue_assigned" })).toBe(true);
+  it("keeps agent-scoped sessions alive on assignment wake by default", () => {
+    expect(shouldResetTaskSessionForWake({ wakeReason: "issue_assigned" })).toBe(false);
   });
 
-  it("resets session context on execution review wakes", () => {
-    expect(shouldResetTaskSessionForWake({ wakeReason: "execution_review_requested" })).toBe(true);
+  it("still supports issue-scoped reset behavior on assignment wake", () => {
+    expect(shouldResetTaskSessionForWake({ wakeReason: "issue_assigned", paperclipSessionScope: "issue" })).toBe(true);
   });
 
-  it("resets session context on execution approval wakes", () => {
-    expect(shouldResetTaskSessionForWake({ wakeReason: "execution_approval_requested" })).toBe(true);
+  it("still supports issue-scoped reset behavior on execution review wakes", () => {
+    expect(shouldResetTaskSessionForWake({ wakeReason: "execution_review_requested", paperclipSessionScope: "issue" })).toBe(true);
   });
 
-  it("resets session context on execution changes-requested wakes", () => {
-    expect(shouldResetTaskSessionForWake({ wakeReason: "execution_changes_requested" })).toBe(true);
+  it("still supports issue-scoped reset behavior on execution approval wakes", () => {
+    expect(shouldResetTaskSessionForWake({ wakeReason: "execution_approval_requested", paperclipSessionScope: "issue" })).toBe(true);
+  });
+
+  it("still supports issue-scoped reset behavior on execution changes-requested wakes", () => {
+    expect(shouldResetTaskSessionForWake({ wakeReason: "execution_changes_requested", paperclipSessionScope: "issue" })).toBe(true);
   });
 
   it("preserves session context on timer heartbeats", () => {
@@ -1374,6 +1478,15 @@ describe("shouldResetTaskSessionForWake", () => {
       shouldResetTaskSessionForWake({
         wakeSource: "on_demand",
         wakeTriggerDetail: "manual",
+      }),
+    ).toBe(false);
+  });
+
+  it("keeps agent-scoped sessions alive across new assignments", () => {
+    expect(
+      shouldResetTaskSessionForWake({
+        wakeReason: "issue_assigned",
+        paperclipSessionScope: "agent",
       }),
     ).toBe(false);
   });
@@ -1935,30 +2048,40 @@ describe("normalizeSessionParams", () => {
 });
 
 describe("deriveTaskKeyWithHeartbeatFallback", () => {
-  it("returns explicit taskKey when present", () => {
-    expect(deriveTaskKeyWithHeartbeatFallback({ taskKey: "issue-123" }, null)).toBe("issue-123");
+  it("uses a stable agent key by default even when a taskKey is present", () => {
+    expect(deriveTaskKeyWithHeartbeatFallback({ taskKey: "issue-123" }, null)).toBe("__agent__");
   });
 
-  it("returns explicit issueId when no taskKey", () => {
-    expect(deriveTaskKeyWithHeartbeatFallback({ issueId: "issue-456" }, null)).toBe("issue-456");
-  });
-
-  it("returns __heartbeat__ for timer wakes with no explicit key", () => {
-    expect(deriveTaskKeyWithHeartbeatFallback({ wakeSource: "timer" }, null)).toBe("__heartbeat__");
-  });
-
-  it("prefers explicit key over heartbeat fallback even on timer wakes", () => {
+  it("collapses to a stable agent key when agent-scoped sessions are enabled", () => {
     expect(
-      deriveTaskKeyWithHeartbeatFallback({ wakeSource: "timer", taskKey: "issue-789" }, null),
+      deriveTaskKeyWithHeartbeatFallback({ paperclipSessionScope: "agent", issueId: "issue-123" }, null),
+    ).toBe("__agent__");
+  });
+
+  it("still returns explicit taskKey for issue-scoped sessions", () => {
+    expect(deriveTaskKeyWithHeartbeatFallback({ paperclipSessionScope: "issue", taskKey: "issue-123" }, null)).toBe("issue-123");
+  });
+
+  it("returns explicit issueId when no taskKey for issue-scoped sessions", () => {
+    expect(deriveTaskKeyWithHeartbeatFallback({ paperclipSessionScope: "issue", issueId: "issue-456" }, null)).toBe("issue-456");
+  });
+
+  it("returns __heartbeat__ for timer wakes with no explicit key in issue scope", () => {
+    expect(deriveTaskKeyWithHeartbeatFallback({ paperclipSessionScope: "issue", wakeSource: "timer" }, null)).toBe("__heartbeat__");
+  });
+
+  it("prefers explicit key over heartbeat fallback in issue scope", () => {
+    expect(
+      deriveTaskKeyWithHeartbeatFallback({ paperclipSessionScope: "issue", wakeSource: "timer", taskKey: "issue-789" }, null),
     ).toBe("issue-789");
   });
 
-  it("returns null for non-timer wakes with no explicit key", () => {
-    expect(deriveTaskKeyWithHeartbeatFallback({ wakeSource: "on_demand" }, null)).toBeNull();
+  it("returns __agent__ for non-timer wakes with no explicit key by default", () => {
+    expect(deriveTaskKeyWithHeartbeatFallback({ wakeSource: "on_demand" }, null)).toBe("__agent__");
   });
 
-  it("returns null for empty context", () => {
-    expect(deriveTaskKeyWithHeartbeatFallback({}, null)).toBeNull();
+  it("returns __agent__ for empty context by default", () => {
+    expect(deriveTaskKeyWithHeartbeatFallback({}, null)).toBe("__agent__");
   });
 });
 
